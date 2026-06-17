@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <title>Local M3U8 Player</title>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      color: #fff;
+      font-family: Arial, sans-serif;
+    }
+
+    .topbar {
+      padding: 16px;
+      background: #1c1c1c;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    video {
+      width: 100vw;
+      height: calc(100vh - 72px);
+      background: #000;
+      display: block;
+    }
+
+    select, input, button {
+      padding: 8px 10px;
+      font-size: 14px;
+    }
+
+    .note {
+      opacity: 0.7;
+      font-size: 13px;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="topbar">
+    <input id="folderInput" type="file" webkitdirectory directory multiple />
+    <select id="playlistSelect"></select>
+    <button id="playBtn">Oynat</button>
+    <span class="note">M3U8 dosyası ve segmentler aynı klasör yapısında olmalı.</span>
+  </div>
+
+  <video id="video" controls autoplay muted></video>
+
+  <script>
+    const folderInput = document.getElementById("folderInput");
+    const playlistSelect = document.getElementById("playlistSelect");
+    const playBtn = document.getElementById("playBtn");
+    const video = document.getElementById("video");
+
+    let fileMap = new Map();
+    let objectUrls = [];
+    let hls = null;
+
+    folderInput.addEventListener("change", () => {
+      fileMap.clear();
+      playlistSelect.innerHTML = "";
+
+      const files = Array.from(folderInput.files);
+
+      files.forEach(file => {
+        fileMap.set(file.webkitRelativePath, file);
+      });
+
+      const playlists = files.filter(file =>
+        file.name.toLowerCase().endsWith(".m3u8")
+      );
+
+      playlists.forEach(file => {
+        const option = document.createElement("option");
+        option.value = file.webkitRelativePath;
+        option.textContent = file.webkitRelativePath;
+        playlistSelect.appendChild(option);
+      });
+
+      if (!playlists.length) {
+        alert("Seçilen klasörde .m3u8 dosyası bulunamadı.");
+      }
+    });
+
+    playBtn.addEventListener("click", async () => {
+      const selectedPath = playlistSelect.value;
+
+      if (!selectedPath) {
+        alert("Önce klasör seç ve bir .m3u8 dosyası seç.");
+        return;
+      }
+
+      cleanup();
+
+      try {
+        const playlistUrl = await buildLocalPlaylistUrl(selectedPath);
+        playHls(playlistUrl);
+      } catch (err) {
+        console.error(err);
+        alert("Video hazırlanırken hata oluştu. Console'u kontrol et.");
+      }
+    });
+
+    async function buildLocalPlaylistUrl(path) {
+      const file = fileMap.get(path);
+
+      if (!file) {
+        throw new Error("Playlist bulunamadı: " + path);
+      }
+
+      const text = await file.text();
+      const basePath = dirname(path);
+
+      const lines = text.split(/\r?\n/);
+      const rewrittenLines = [];
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+
+        if (!trimmed) {
+          rewrittenLines.push(line);
+          continue;
+        }
+
+        if (trimmed.startsWith("#") && trimmed.includes('URI="')) {
+          const replaced = await replaceUriAttributes(line, basePath);
+          rewrittenLines.push(replaced);
+          continue;
+        }
+
+        if (trimmed.startsWith("#")) {
+          rewrittenLines.push(line);
+          continue;
+        }
+
+        if (isRemoteUrl(trimmed)) {
+          rewrittenLines.push(line);
+          continue;
+        }
+
+        const resolvedPath = normalizePath(basePath + "/" + stripQuery(trimmed));
+        const targetFile = fileMap.get(resolvedPath);
+
+        if (!targetFile) {
+          console.warn("Dosya bulunamadı:", resolvedPath);
+          rewrittenLines.push(line);
+          continue;
+        }
+
+        if (resolvedPath.toLowerCase().endsWith(".m3u8")) {
+          const nestedPlaylistUrl = await buildLocalPlaylistUrl(resolvedPath);
+          rewrittenLines.push(nestedPlaylistUrl);
+        } else {
+          const blobUrl = URL.createObjectURL(targetFile);
+          objectUrls.push(blobUrl);
+          rewrittenLines.push(blobUrl);
+        }
+      }
+
+      const rewrittenPlaylist = rewrittenLines.join("\n");
+      const blob = new Blob([rewrittenPlaylist], {
+        type: "application/vnd.apple.mpegurl"
+      });
+
+      const playlistBlobUrl = URL.createObjectURL(blob);
+      objectUrls.push(playlistBlobUrl);
+
+      return playlistBlobUrl;
+    }
+
+    async function replaceUriAttributes(line, basePath) {
+      const regex = /URI="([^"]+)"/g;
+      const matches = [...line.matchAll(regex)];
+
+      let newLine = line;
+
+      for (const match of matches) {
+        const originalUri = match[1];
+
+        if (isRemoteUrl(originalUri)) continue;
+
+        const resolvedPath = normalizePath(basePath + "/" + stripQuery(originalUri));
+        const targetFile = fileMap.get(resolvedPath);
+
+        if (!targetFile) {
+          console.warn("URI dosyası bulunamadı:", resolvedPath);
+          continue;
+        }
+
+        const blobUrl = URL.createObjectURL(targetFile);
+        objectUrls.push(blobUrl);
+
+        newLine = newLine.replace(`URI="${originalUri}"`, `URI="${blobUrl}"`);
+      }
+
+      return newLine;
+    }
+
+    function playHls(sourceUrl) {
+      if (hls) {
+        hls.destroy();
+        hls = null;
+      }
+
+      if (Hls.isSupported()) {
+        hls = new Hls({
+          enableWorker: true
+        });
+
+        hls.loadSource(sourceUrl);
+        hls.attachMedia(video);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          video.play();
+        });
+
+        hls.on(Hls.Events.ERROR, (event, data) => {
+          console.error("HLS Error:", data);
+        });
+      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = sourceUrl;
+        video.play();
+      } else {
+        alert("Bu tarayıcı HLS oynatmayı desteklemiyor.");
+      }
+    }
+
+    function cleanup() {
+      objectUrls.forEach(url => URL.revokeObjectURL(url));
+      objectUrls = [];
+
+      if (hls) {
+        hls.destroy();
+        hls = null;
+      }
+
+      video.removeAttribute("src");
+      video.load();
+    }
+
+    function dirname(path) {
+      const parts = path.split("/");
+      parts.pop();
+      return parts.join("/");
+    }
+
+    function normalizePath(path) {
+      const parts = path.split("/");
+      const stack = [];
+
+      for (const part of parts) {
+        if (!part || part === ".") continue;
+        if (part === "..") stack.pop();
+        else stack.push(part);
+      }
+
+      return stack.join("/");
+    }
+
+    function stripQuery(url) {
+      return url.split("?")[0].split("#")[0];
+    }
+
+    function isRemoteUrl(url) {
+      return /^https?:\/\//i.test(url) || /^blob:/i.test(url) || /^data:/i.test(url);
+    }
+  </script>
+</body>
+</html>
